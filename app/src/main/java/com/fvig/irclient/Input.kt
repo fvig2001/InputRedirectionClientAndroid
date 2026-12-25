@@ -16,11 +16,17 @@ class Input {
     @Volatile var touch = -1        // -1 = none, else y shl 16 or x
     val accel = ShortArray(3)
     val gyro = ShortArray(3)
+    @Volatile var l3 = false
+    @Volatile var r3 = false
+    @Volatile var mouse = false      // cc3dsfs virtual mouse is on: the right stick belongs to it
+    @Volatile var motionOff = false  // switched off with L3 in cc3dsfs
+    @Volatile var remoteTouch = -1   // click in the cc3dsfs window
     private var homeLatched = false
 
     fun reset() {
         keys = 0; hat = 0; lx = 0f; ly = 0f; rx = 0f; ry = 0f; touch = -1
         zlKey = false; zrKey = false; zlAxis = false; zrAxis = false; homeKey = false
+        l3 = false; r3 = false; mouse = false; motionOff = false; remoteTouch = -1
         homeLatched = false
     }
 
@@ -34,7 +40,7 @@ class Input {
         val b = ByteBuffer.allocate(if (motion) 36 else 20).order(ByteOrder.LITTLE_ENDIAN)
         b.putInt(k.inv() and 0xFFF)
 
-        val t = touch
+        val t = if (touch >= 0) touch else remoteTouch
         b.putInt(if (t < 0) 0x2000000 else
             (1 shl 24) or ((0xFFF * (t shr 16) / 240) shl 12) or (0xFFF * (t and 0xFFFF) / 320))
 
@@ -42,7 +48,8 @@ class Input {
         b.putInt(if (x == 0f && y == 0f) 0x7FF7FF else
             (clamp(y * 0x5D0 + 0x800, 0xFFF) shl 12) or clamp(x * 0x5D0 + 0x800, 0xFFF))
 
-        val cx = rx; val cy = ry
+        val cx = if (mouse) 0f else rx
+        val cy = if (mouse) 0f else ry
         val ir = (if (zrKey || zrAxis) 2 else 0) or (if (zlKey || zlAxis) 4 else 0)
         val s = sqrt(0.5f) * 127
         b.putInt(if (cx == 0f && cy == 0f && ir == 0) 0x80800081.toInt() else

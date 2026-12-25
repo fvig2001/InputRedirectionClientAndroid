@@ -1,6 +1,7 @@
 package com.fvig.irclient
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import java.net.InetSocketAddress
 import java.net.StandardSocketOptions
 import java.nio.ByteBuffer
@@ -17,6 +18,8 @@ class Session(
     private val seen = BooleanArray(128)
     private var frameId = 0
     private var got = 0
+    private var count = 128
+    private var size = 0
     private var haveId = false
     private var sending = false
 
@@ -46,11 +49,14 @@ class Session(
                 var lastFrag = 0L; var lastNack = 0L
                 var rounds = 0; var asked = 0; var nackId = -1
                 var nonce = 0
+                var lastPad = ByteArray(0)
+                var lastPadTime = 0L
+                var lastState = 0L
                 while (running) {
                     val now = System.nanoTime() / 1_000_000
 
                     // Send only on change; sticks and motion are capped at about 120 Hz.
-                    val p = input.packet(motion)
+                    val p = input.packet(motion && !input.motionOff)
                     val since = now - lastSend
                     val changed = !p.contentEquals(last)
                     val urgent = changed && (last.size != p.size ||
@@ -61,6 +67,19 @@ class Session(
 
                     if (pc != null && now - lastPing >= 1000) {
                         net.send(message(1, ++nonce), pc); lastPing = now
+                    }
+
+                    if (pc != null) {
+                        val pad = ByteBuffer.allocate(14).order(ByteOrder.LITTLE_ENDIAN)
+                        pad.put("IRBS".toByteArray()).put(1).put(6).putShort(0)
+                        pad.put(((if (input.l3) 1 else 0) or (if (input.r3) 2 else 0)).toByte()).put(0)
+                        pad.putShort((input.rx.coerceIn(-1f, 1f) * 32767).toInt().toShort())
+                        pad.putShort((input.ry.coerceIn(-1f, 1f) * 32767).toInt().toShort())
+                        val bytes = pad.array()
+                        if (now - lastPadTime >= 200 || (now - lastPadTime >= 8 && !bytes.contentEquals(lastPad))) {
+                            net.send(ByteBuffer.wrap(bytes), pc); lastPad = bytes; lastPadTime = now
+                        }
+                        if (now - lastState > 1000) { input.mouse = false; input.remoteTouch = -1; input.motionOff = false }
                     }
 
                     for (i in 0 until 512) {
@@ -80,6 +99,13 @@ class Session(
                             val ok = rx.get(12).toInt() == 1
                             if (sending && !ok) onFrame(null)
                             sending = ok
+                        } else if (type == 7 && n >= 14) {
+                            lastState = now
+                            val f = rx.get(8).toInt()
+                            input.mouse = f and 1 != 0
+                            input.motionOff = f and 4 != 0
+                            input.remoteTouch = if (f and 2 == 0) -1 else
+                                (rx.getShort(12).toInt().coerceIn(0, 239) shl 16) or rx.getShort(10).toInt().coerceIn(0, 319)
                         } else if (type == 3 && n >= 24) {
                             if (fragment(rx, n)) lastFrag = now
                         }
@@ -88,16 +114,16 @@ class Session(
                     if (sending && now - lastReply > 3500) { sending = false; haveId = false; onFrame(null) }
 
                     // Ask for lost fragments.
-                    if (pc != null && haveId && got in 1..127) {
+                    if (pc != null && haveId && got in 1 until count) {
                         if (frameId != nackId) { nackId = frameId; rounds = 0 }
-                        val stalled = now - lastFrag >= 8
-                        val due = if (rounds == 0) stalled || seen[127]
+                        val stalled = now - lastFrag >= 20
+                        val due = if (rounds == 0) stalled || seen[count - 1]
                                   else stalled && now - lastNack >= 10 + asked / 4
-                        if (rounds < 5 && due) {
+                        if (rounds < 2 && due) {
                             val m = ByteArray(16)
-                            for (i in 0..127) if (!seen[i])
+                            for (i in 0 until count) if (!seen[i])
                                 m[i shr 3] = (m[i shr 3].toInt() or (1 shl (i and 7))).toByte()
-                            asked = 128 - got
+                            asked = count - got
                             net.send(message(4, frameId, m), pc)
                             rounds++; lastNack = now
                         }
@@ -121,7 +147,7 @@ class Session(
 
     private fun message(type: Int, value: Int, extra: ByteArray = ByteArray(0)): ByteBuffer {
         val b = ByteBuffer.allocate(12 + extra.size).order(ByteOrder.LITTLE_ENDIAN)
-        b.put("IRBS".toByteArray()).put(1).put(type.toByte()).putShort(1) /* 1 = fast receiver */.putInt(value).put(extra)
+        b.put("IRBS".toByteArray()).put(1).put(type.toByte()).putShort(3) /* 1 = fast receiver, 2 = takes JPEG */.putInt(value).put(extra)
         b.flip()
         return b
     }
@@ -130,16 +156,23 @@ class Session(
         val id = b.getInt(8)
         val index = b.getShort(12).toInt()
         val len = b.getShort(22).toInt()
-        if (index !in 0..127 || b.getShort(14).toInt() != 128 || b.get(20).toInt() != 0 ||
-            len != minOf(1200, raw.size - index * 1200) || n != 24 + len) return false
-        if (!haveId || id - frameId > 0) { frameId = id; haveId = true; got = 0; seen.fill(false) }
-        if (id != frameId || seen[index]) return false
+        val total = b.getShort(14).toInt()
+        val format = b.get(20).toInt()
+        if (total !in 1..128 || index !in 0 until total || format !in 0..1 ||
+            len !in 1..1200 || (index < total - 1 && len != 1200) || n != 24 + len) return false
+        if (!haveId || id - frameId > 0) {
+            frameId = id; haveId = true; got = 0; size = 0; count = total; seen.fill(false)
+        }
+        if (id != frameId || total != count || seen[index]) return false
         System.arraycopy(b.array(), 24, raw, index * 1200, len)
         seen[index] = true
-        if (++got == 128 && sending) {
-            val bmp = Bitmap.createBitmap(320, 240, Bitmap.Config.RGB_565)
-            bmp.copyPixelsFromBuffer(ByteBuffer.wrap(raw))
-            onFrame(bmp)
+        if (index == total - 1) size = index * 1200 + len
+        if (++got == total && sending) {
+            val bmp = if (format == 1) BitmapFactory.decodeByteArray(raw, 0, size)
+                else if (size == raw.size) Bitmap.createBitmap(320, 240, Bitmap.Config.RGB_565)
+                    .apply { copyPixelsFromBuffer(ByteBuffer.wrap(raw)) }
+                else null
+            if (bmp != null) onFrame(bmp)
         }
         return true
     }

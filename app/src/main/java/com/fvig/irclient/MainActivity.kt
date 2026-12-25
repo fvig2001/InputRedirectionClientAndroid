@@ -7,6 +7,11 @@ import android.view.*
 import android.widget.*
 import kotlin.math.abs
 
+private val AXES = arrayOf("+X", "-X", "+Y", "-Y", "+Z", "-Z")
+private val AXIS_KEYS = arrayOf("ax", "ay", "az", "gx", "gy", "gz")
+private val AXIS_LABELS = arrayOf("Accel X", "Accel Y", "Accel Z", "Gyro X (roll)", "Gyro Y (pitch)", "Gyro Z (yaw)")
+private val AXIS_DEFAULTS = intArrayOf(1, 5, 2, 2, 0, 4)
+
 class MainActivity : Activity(), SensorEventListener {
     private val input = Input()
     private var session: Session? = null
@@ -32,6 +37,17 @@ class MainActivity : Activity(), SensorEventListener {
         val pc = field("pc", "Consolizer IP")
         val motion = check("motion", "Send motion (experimental)")
         val swap = check("swap", "Swap A/B and X/Y")
+        val pickers = AXIS_KEYS.indices.map { i ->
+            val row = LinearLayout(this)
+            row.addView(TextView(this).apply { text = AXIS_LABELS[i] + "  uses device  " })
+            val spinner = Spinner(this).apply {
+                adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, AXES)
+                setSelection(prefs.getInt(AXIS_KEYS[i], AXIS_DEFAULTS[i]))
+            }
+            row.addView(spinner)
+            box.addView(row)
+            spinner
+        }
         box.addView(Button(this).apply {
             text = "Connect"
             setOnClickListener {
@@ -42,7 +58,9 @@ class MainActivity : Activity(), SensorEventListener {
                 } else {
                     prefs.edit().putString("ip", a).putString("pc", b)
                         .putBoolean("mirror", useMirror.isChecked).putBoolean("motion", motion.isChecked)
-                        .putBoolean("swap", swap.isChecked).apply()
+                        .putBoolean("swap", swap.isChecked)
+                        .also { ed -> pickers.forEachIndexed { i, s -> ed.putInt(AXIS_KEYS[i], s.selectedItemPosition) } }
+                        .apply()
                     connect()
                 }
             }
@@ -134,6 +152,8 @@ class MainActivity : Activity(), SensorEventListener {
             KeyEvent.KEYCODE_BUTTON_L1 -> 9
             KeyEvent.KEYCODE_BUTTON_L2 -> { input.zlKey = down; return true }
             KeyEvent.KEYCODE_BUTTON_R2 -> { input.zrKey = down; return true }
+            KeyEvent.KEYCODE_BUTTON_THUMBL -> { input.l3 = down; return true }
+            KeyEvent.KEYCODE_BUTTON_THUMBR -> { input.r3 = down; return true }
             KeyEvent.KEYCODE_BUTTON_MODE -> { input.homeKey = down; return true }
             else -> return super.dispatchKeyEvent(e)
         }
@@ -167,13 +187,17 @@ class MainActivity : Activity(), SensorEventListener {
             Surface.ROTATION_270 -> v[1] to -v[0]
             else -> v[0] to v[1]
         }
-        fun s(f: Float) = f.toInt().coerceIn(-32767, 32767).toShort()
+        val device = floatArrayOf(x, y, v[2])
+        // Option order: +X -X +Y -Y +Z -Z
+        fun pick(i: Int, scale: Float): Short {
+            val c = prefs.getInt(AXIS_KEYS[i], AXIS_DEFAULTS[i])
+            val f = device[c / 2] * (if (c % 2 == 0) scale else -scale)
+            return f.toInt().coerceIn(-32767, 32767).toShort()
+        }
         if (e.sensor.type == Sensor.TYPE_ACCELEROMETER) {
-            val k = 512 / 9.80665f
-            input.accel[0] = s(-x * k); input.accel[1] = s(-v[2] * k); input.accel[2] = s(y * k)
+            for (i in 0..2) input.accel[i] = pick(i, 512 / 9.80665f)
         } else {
-            val k = 14.375f * 57.2958f
-            input.gyro[0] = s(y * k); input.gyro[1] = s(x * k); input.gyro[2] = s(v[2] * k)
+            for (i in 0..2) input.gyro[i] = pick(i + 3, 14.375f * 57.2958f)
         }
     }
 
