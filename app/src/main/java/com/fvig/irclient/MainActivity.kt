@@ -1,16 +1,23 @@
 package com.fvig.irclient
 
 import android.app.Activity
+import android.app.Presentation
 import android.hardware.*
+import android.hardware.display.DisplayManager
 import android.os.Bundle
 import android.view.*
 import android.widget.*
 import kotlin.math.abs
 
+private val AUDIO_OUTPUTS = arrayOf("System default", "Speaker", "Headphones / USB / Bluetooth", "HDMI")
 private val AXES = arrayOf("+X", "-X", "+Y", "-Y", "+Z", "-Z")
 private val AXIS_KEYS = arrayOf("ax", "ay", "az", "gx", "gy", "gz")
 private val AXIS_LABELS = arrayOf("Accel X", "Accel Y", "Accel Z", "Gyro X (roll)", "Gyro Y (pitch)", "Gyro Z (yaw)")
 private val AXIS_DEFAULTS = intArrayOf(1, 5, 2, 2, 0, 4)
+
+@Suppress("DEPRECATION")
+private const val FULLSCREEN = View.SYSTEM_UI_FLAG_FULLSCREEN or
+    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
 
 class MainActivity : Activity(), SensorEventListener {
     private val input = Input()
@@ -20,11 +27,20 @@ class MainActivity : Activity(), SensorEventListener {
     private var setup: JoyConSetup? = null
     private var closeSubScreen: (() -> Unit)? = null
     private var mirror: MirrorView? = null
+    private var external: Presentation? = null
+    @Volatile private var externalView: MirrorView? = null
+    private val displays by lazy { getSystemService(DisplayManager::class.java) }
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(id: Int) { if (session != null) showExternal() }
+        override fun onDisplayRemoved(id: Int) { if (session != null) showExternal() }
+        override fun onDisplayChanged(id: Int) {}
+    }
     private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
     private val prefs by lazy { getSharedPreferences("cfg", MODE_PRIVATE) }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        displays.registerDisplayListener(displayListener, null)
         // Don't leave buttons stuck down if a controller drops out
         getSystemService(android.hardware.input.InputManager::class.java).registerInputDeviceListener(
             object : android.hardware.input.InputManager.InputDeviceListener {
@@ -47,8 +63,24 @@ class MainActivity : Activity(), SensorEventListener {
             text = label; isChecked = prefs.getBoolean(key, false); box.addView(this)
         }
         val ip = field("ip", "Target 3DS IP")
-        val useMirror = check("mirror", "Consolizer (cc3dsfs) bottom screen")
+        val useBottom = check("mirror", "Consolizer (bottom)")
+        val useTop = check("top", "Consolizer (top)")
+        val useAudio = check("audio", "Consolizer (audio)")
         val pc = field("pc", "Consolizer IP")
+        fun choice(key: String, label: String, options: Array<String>): Spinner {
+            val row = LinearLayout(this)
+            row.addView(TextView(this).apply { text = "$label  " })
+            val spinner = Spinner(this).apply {
+                adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, options)
+                setSelection(prefs.getInt(key, 0))
+            }
+            row.addView(spinner)
+            box.addView(row)
+            return spinner
+        }
+        val mainScreen = choice("mainScreen", "Main screen", arrayOf("Bottom", "Top"))
+        val extScreen = choice("extScreen", "External screen", arrayOf("Top", "Bottom"))
+        val audioOutput = choice("audioOutput", "Audio output", AUDIO_OUTPUTS)
         val swap = check("swap", "Swap A/B and X/Y")
         val useMic = check("mic", "Send microphone to consolizer")
         val volumeLabel = TextView(this)
@@ -82,16 +114,22 @@ class MainActivity : Activity(), SensorEventListener {
             setOnClickListener {
                 val a = ip.text.toString().trim()
                 val b = pc.text.toString().trim()
-                if (!valid(a) || (useMirror.isChecked && !valid(b))) {
+                val usePc = useBottom.isChecked || useTop.isChecked || useAudio.isChecked
+                if (!valid(a) || (usePc && !valid(b))) {
                     Toast.makeText(context, "Enter a valid IP address", Toast.LENGTH_SHORT).show()
-                } else if (useMic.isChecked && !useMirror.isChecked) {
+                } else if (useMic.isChecked && !usePc) {
                     Toast.makeText(context, "The microphone needs the consolizer connection", Toast.LENGTH_SHORT).show()
                 } else if (useMic.isChecked && !micAllowed()) {
                     askForMic()
                 } else {
                     prefs.edit().putString("ip", a).putString("pc", b)
-                        .putBoolean("mirror", useMirror.isChecked)
+                        .putBoolean("mirror", useBottom.isChecked)
+                        .putBoolean("top", useTop.isChecked)
+                        .putBoolean("audio", useAudio.isChecked)
                         .putBoolean("swap", swap.isChecked)
+                        .putInt("mainScreen", mainScreen.selectedItemPosition)
+                        .putInt("extScreen", extScreen.selectedItemPosition)
+                        .putInt("audioOutput", audioOutput.selectedItemPosition)
                         .putBoolean("mic", useMic.isChecked).putInt("micVolume", volume.progress)
                         .apply()
                     connect()
@@ -143,7 +181,7 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun connect() {
         input.reset()
-        val view = MirrorView(this, input).apply { keepScreenOn = true }
+        val view = MirrorView(this, input, prefs.getInt("mainScreen", 0) == 1).apply { keepScreenOn = true }
         mirror = view
         setContentView(view)
         fullscreen()
@@ -163,15 +201,57 @@ class MainActivity : Activity(), SensorEventListener {
             for (type in intArrayOf(Sensor.TYPE_ACCELEROMETER, Sensor.TYPE_GYROSCOPE))
                 sm.getDefaultSensor(type)?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME) }
         }
-        val pc = if (prefs.getBoolean("mirror", false)) prefs.getString("pc", "") else null
-        session = Session(input, prefs.getString("ip", "")!!, pc, motion) { bmp ->
-            view.post { view.frame = bmp }
-        }.also { it.start() }
+        val usePc = listOf("mirror", "top", "audio").any { prefs.getBoolean(it, false) }
+        val pc = if (usePc) prefs.getString("pc", "") else null
+        session = Session(input, prefs.getString("ip", "")!!, pc, motion, prefs.getBoolean("audio", false),
+            getSystemService(android.media.AudioManager::class.java), prefs.getInt("audioOutput", 0),
+            { text -> runOnUiThread { Toast.makeText(this, text, Toast.LENGTH_LONG).show() } }) { top, bmp ->
+            for (v in listOfNotNull(view, externalView)) if (v.top == top) v.post { v.frame = bmp }
+        }
+        showExternal()   // before starting, so the first request asks for the right screens
+        session?.start()
         // Android normally holds stick movement until the next screen refresh. Ask for it at once.
         if (android.os.Build.VERSION.SDK_INT >= 30)
             view.post { view.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_JOYSTICK) }
         if (pc != null && prefs.getBoolean("mic", false) && micAllowed())
             mic = MicSender(pc, prefs.getInt("micVolume", 100) / 100f).also { it.start() }
+    }
+
+    /** Puts the chosen screen on the second display, if there is one (the Thor's bottom screen, HDMI...). */
+    @Suppress("DEPRECATION")
+    private fun showExternal() {
+        val own = windowManager.defaultDisplay.displayId
+        val display = displays.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)
+            .firstOrNull { it.displayId != own }
+        if (display == null || external?.display?.displayId != display.displayId || external?.isShowing != true) {
+            hideExternal()
+            if (display != null) {
+                val shown = Presentation(this, display)
+                // Never takes focus, so touching it doesn't take the controller away from the main window
+                shown.window?.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                val view = MirrorView(shown.context, input, prefs.getInt("extScreen", 0) == 0)
+                shown.setContentView(view)
+                try {
+                    shown.show()
+                    shown.window?.decorView?.systemUiVisibility = FULLSCREEN
+                    external = shown
+                    externalView = view
+                } catch (e: WindowManager.InvalidDisplayException) {
+                    android.util.Log.w("irclient", "second display went away", e)
+                }
+            }
+        }
+        val views = listOfNotNull(mirror, externalView)
+        session?.wantTop = prefs.getBoolean("top", false) && views.any { it.top }
+        session?.wantBottom = prefs.getBoolean("mirror", false) && views.any { !it.top }
+    }
+
+    private fun hideExternal() {
+        external?.dismiss()
+        external = null
+        externalView = null
+        input.touch = -1
     }
 
     private fun stop() {
@@ -180,6 +260,7 @@ class MainActivity : Activity(), SensorEventListener {
         mic = null
         session?.finish()
         session = null
+        hideExternal()
         wifiLock?.release()
         wifiLock = null
         getSystemService(SensorManager::class.java).unregisterListener(this)
@@ -193,6 +274,7 @@ class MainActivity : Activity(), SensorEventListener {
         showSetup()
     }
 
+    override fun onDestroy() { displays.unregisterDisplayListener(displayListener); super.onDestroy() }
     override fun onPause() { super.onPause(); stop() }
     override fun onResume() { super.onResume(); if (session == null) start() }
     override fun onWindowFocusChanged(focus: Boolean) {
@@ -202,8 +284,7 @@ class MainActivity : Activity(), SensorEventListener {
 
     @Suppress("DEPRECATION")
     private fun fullscreen() {
-        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_FULLSCREEN or
-            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+        window.decorView.systemUiVisibility = FULLSCREEN
     }
 
     @Deprecated("Deprecated in Java")

@@ -6,16 +6,17 @@ import android.graphics.*
 import android.view.MotionEvent
 import android.view.View
 
-/** The bottom screen, 4:3 and centred. White until a picture arrives. Touch is forwarded. */
-class MirrorView(context: Context, private val input: Input) : View(context) {
+/** One 3DS screen, centred. White until a picture arrives. Touch is forwarded on the bottom screen. */
+class MirrorView(context: Context, private val input: Input, val top: Boolean) : View(context) {
+    private val screenWidth = if (top) 400 else 320
     var frame: Bitmap? = null
         set(value) { field = value; invalidate() }
     private val area = RectF()
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply { color = Color.WHITE }
 
     override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
-        val s = minOf(w / 320f, h / 240f)
-        area.set((w - 320 * s) / 2, (h - 240 * s) / 2, (w + 320 * s) / 2, (h + 240 * s) / 2)
+        val s = minOf(w / screenWidth.toFloat(), h / 240f)
+        area.set((w - screenWidth * s) / 2, (h - 240 * s) / 2, (w + screenWidth * s) / 2, (h + 240 * s) / 2)
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -25,6 +26,7 @@ class MirrorView(context: Context, private val input: Input) : View(context) {
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (top) return false
         val up = e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL
         if (e.actionMasked == MotionEvent.ACTION_DOWN && !area.contains(e.x, e.y)) return false
         input.touch = if (up) -1 else {
