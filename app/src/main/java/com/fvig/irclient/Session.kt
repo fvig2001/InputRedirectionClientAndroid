@@ -23,6 +23,11 @@ class Session(
     private var haveId = false
     private var sending = false
 
+    @Volatile private var waiter: java.nio.channels.Selector? = null
+
+    /** Input changed: send now instead of at the next 4 ms tick. */
+    fun poke() { waiter?.wakeup() }
+
     fun finish() { running = false; join(500) }
 
     override fun run() {
@@ -41,6 +46,7 @@ class Session(
                 try { net.bind(InetSocketAddress(4951)) } catch (e: Exception) { net.bind(null) }
 
                 val selector = java.nio.channels.Selector.open()
+                waiter = selector
                 net.register(selector, java.nio.channels.SelectionKey.OP_READ)
 
                 val rx = ByteBuffer.allocate(1300).order(ByteOrder.LITTLE_ENDIAN)

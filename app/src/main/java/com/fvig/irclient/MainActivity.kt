@@ -15,12 +15,26 @@ private val AXIS_DEFAULTS = intArrayOf(1, 5, 2, 2, 0, 4)
 class MainActivity : Activity(), SensorEventListener {
     private val input = Input()
     private var session: Session? = null
+    private var mic: MicSender? = null
+    private val joyCon by lazy { JoyCon(input, prefs) }
+    private var setup: JoyConSetup? = null
+    private var closeSubScreen: (() -> Unit)? = null
     private var mirror: MirrorView? = null
     private var wifiLock: android.net.wifi.WifiManager.WifiLock? = null
     private val prefs by lazy { getSharedPreferences("cfg", MODE_PRIVATE) }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        // Don't leave buttons stuck down if a controller drops out
+        getSystemService(android.hardware.input.InputManager::class.java).registerInputDeviceListener(
+            object : android.hardware.input.InputManager.InputDeviceListener {
+                override fun onInputDeviceAdded(id: Int) {}
+                override fun onInputDeviceChanged(id: Int) {}
+                override fun onInputDeviceRemoved(id: Int) {
+                    joyCon.release()
+                    input.lx = 0f; input.ly = 0f; input.rx = 0f; input.ry = 0f
+                }
+            }, null)
         showSetup()
     }
 
@@ -35,8 +49,66 @@ class MainActivity : Activity(), SensorEventListener {
         val ip = field("ip", "Target 3DS IP")
         val useMirror = check("mirror", "Consolizer (cc3dsfs) bottom screen")
         val pc = field("pc", "Consolizer IP")
-        val motion = check("motion", "Send motion (experimental)")
         val swap = check("swap", "Swap A/B and X/Y")
+        val useMic = check("mic", "Send microphone to consolizer")
+        val volumeLabel = TextView(this)
+        val volume = SeekBar(this).apply { max = 400; progress = prefs.getInt("micVolume", 100) }
+        fun showVolume() { volumeLabel.text = "Mic volume: ${volume.progress}%" }
+        showVolume()
+        volume.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) = showVolume()
+            override fun onStartTrackingTouch(bar: SeekBar?) {}
+            override fun onStopTrackingTouch(bar: SeekBar?) {}
+        })
+        box.addView(volumeLabel)
+        box.addView(volume)
+        useMic.setOnCheckedChangeListener { _, on -> if (on && !micAllowed()) askForMic() }
+        box.addView(Button(this).apply {
+            text = "Gyro / accelerometer settings"
+            setOnClickListener { showMotionSettings(box.parent as View) }
+        })
+        box.addView(Button(this).apply {
+            text = "Set up Joy-Cons"
+            setOnClickListener {
+                // Come back to this same screen, keeping what was typed
+                val screen = box.parent as View
+                closeSubScreen = { setup = null; closeSubScreen = null; setContentView(screen) }
+                setup = JoyConSetup(this@MainActivity, prefs) { closeSubScreen?.invoke() }
+                    .also { setContentView(it.view) }
+            }
+        })
+        box.addView(Button(this).apply {
+            text = "Connect"
+            setOnClickListener {
+                val a = ip.text.toString().trim()
+                val b = pc.text.toString().trim()
+                if (!valid(a) || (useMirror.isChecked && !valid(b))) {
+                    Toast.makeText(context, "Enter a valid IP address", Toast.LENGTH_SHORT).show()
+                } else if (useMic.isChecked && !useMirror.isChecked) {
+                    Toast.makeText(context, "The microphone needs the consolizer connection", Toast.LENGTH_SHORT).show()
+                } else if (useMic.isChecked && !micAllowed()) {
+                    askForMic()
+                } else {
+                    prefs.edit().putString("ip", a).putString("pc", b)
+                        .putBoolean("mirror", useMirror.isChecked)
+                        .putBoolean("swap", swap.isChecked)
+                        .putBoolean("mic", useMic.isChecked).putInt("micVolume", volume.progress)
+                        .apply()
+                    connect()
+                }
+            }
+        })
+        setContentView(ScrollView(this).apply { addView(box) })
+    }
+
+    /** Back or Cancel returns to [main] without saving. */
+    private fun showMotionSettings(main: View) {
+        closeSubScreen = { closeSubScreen = null; setContentView(main) }
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(64, 32, 64, 32) }
+        val motion = CheckBox(this).apply {
+            text = "Send motion (experimental)"; isChecked = prefs.getBoolean("motion", false)
+        }
+        box.addView(motion)
         val pickers = AXIS_KEYS.indices.map { i ->
             val row = LinearLayout(this)
             row.addView(TextView(this).apply { text = AXIS_LABELS[i] + "  uses device  " })
@@ -48,25 +120,23 @@ class MainActivity : Activity(), SensorEventListener {
             box.addView(row)
             spinner
         }
-        box.addView(Button(this).apply {
-            text = "Connect"
-            setOnClickListener {
-                val a = ip.text.toString().trim()
-                val b = pc.text.toString().trim()
-                if (!valid(a) || (useMirror.isChecked && !valid(b))) {
-                    Toast.makeText(context, "Enter a valid IP address", Toast.LENGTH_SHORT).show()
-                } else {
-                    prefs.edit().putString("ip", a).putString("pc", b)
-                        .putBoolean("mirror", useMirror.isChecked).putBoolean("motion", motion.isChecked)
-                        .putBoolean("swap", swap.isChecked)
-                        .also { ed -> pickers.forEachIndexed { i, s -> ed.putInt(AXIS_KEYS[i], s.selectedItemPosition) } }
-                        .apply()
-                    connect()
-                }
-            }
-        })
+        fun button(label: String, action: () -> Unit) =
+            box.addView(Button(this).apply { text = label; setOnClickListener { action() } })
+        button("Save") {
+            val ed = prefs.edit().putBoolean("motion", motion.isChecked)
+            pickers.forEachIndexed { i, s -> ed.putInt(AXIS_KEYS[i], s.selectedItemPosition) }
+            ed.apply()
+            closeSubScreen?.invoke()
+        }
+        button("Reset axes to default") { pickers.forEachIndexed { i, s -> s.setSelection(AXIS_DEFAULTS[i]) } }
+        button("Cancel") { closeSubScreen?.invoke() }
         setContentView(ScrollView(this).apply { addView(box) })
     }
+
+    private fun micAllowed() =
+        checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    private fun askForMic() = requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 1)
 
     private fun valid(s: String) =
         s.split(".").let { p -> p.size == 4 && p.all { (it.toIntOrNull() ?: -1) in 0..255 } }
@@ -97,9 +167,17 @@ class MainActivity : Activity(), SensorEventListener {
         session = Session(input, prefs.getString("ip", "")!!, pc, motion) { bmp ->
             view.post { view.frame = bmp }
         }.also { it.start() }
+        // Android normally holds stick movement until the next screen refresh. Ask for it at once.
+        if (android.os.Build.VERSION.SDK_INT >= 30)
+            view.post { view.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_JOYSTICK) }
+        if (pc != null && prefs.getBoolean("mic", false) && micAllowed())
+            mic = MicSender(pc, prefs.getInt("micVolume", 100) / 100f).also { it.start() }
     }
 
     private fun stop() {
+        joyCon.release()
+        mic?.finish()
+        mic = null
         session?.finish()
         session = null
         wifiLock?.release()
@@ -130,9 +208,22 @@ class MainActivity : Activity(), SensorEventListener {
 
     @Deprecated("Deprecated in Java")
     @Suppress("DEPRECATION")
-    override fun onBackPressed() { if (mirror != null) disconnect() else super.onBackPressed() }
+    override fun onBackPressed() { closeSubScreen?.let { it(); return }; if (mirror != null) disconnect() else super.onBackPressed() }
+
+    private fun checkStopCombo() {
+        if ((input.keys or input.hat) and Input.STOP_COMBO == Input.STOP_COMBO) disconnect()
+    }
 
     override fun dispatchKeyEvent(e: KeyEvent): Boolean {
+        val side = JoyCon.side(e.device)
+        if (side != null) {
+            setup?.let { it.key(side, e); return true }
+            if (mirror != null && joyCon.key(side, e)) {
+                session?.poke()
+                checkStopCombo()
+                return true
+            }
+        }
         if (mirror == null) return super.dispatchKeyEvent(e)
         val down = e.action == KeyEvent.ACTION_DOWN
         if (down && e.repeatCount > 0 && e.keyCode != KeyEvent.KEYCODE_BACK) return true
@@ -163,6 +254,16 @@ class MainActivity : Activity(), SensorEventListener {
     }
 
     override fun dispatchGenericMotionEvent(e: MotionEvent): Boolean {
+        val side = JoyCon.side(e.device)
+        if (side != null && e.isFromSource(InputDevice.SOURCE_JOYSTICK)) {
+            setup?.let { it.motion(side, e); return true }
+            if (mirror != null) {
+                joyCon.motion(side, e)
+                session?.poke()
+                checkStopCombo()
+                return true
+            }
+        }
         if (mirror == null || !e.isFromSource(InputDevice.SOURCE_JOYSTICK))
             return super.dispatchGenericMotionEvent(e)
         fun axis(a: Int) = e.getAxisValue(a).let { if (abs(it) < 0.1f) 0f else it }
