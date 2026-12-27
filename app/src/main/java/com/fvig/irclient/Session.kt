@@ -107,11 +107,38 @@ class Session(
                 var lastPad = ByteArray(0)
                 var lastPadTime = 0L
                 var lastState = 0L
+                // Serial pad on the consolizer
+                var serialUp = false; var serialHome = false; var lastSerialState = 0L
+                var routed = false; var serialSeq = 0; var lastSerialSend = 0L
+                var lastSerial = Triple(0, 0, 0)
+                fun sendSerial(s: Triple<Int, Int, Int>, copies: Int) {
+                    val m = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+                    m.put("IRBS".toByteArray()).put(1).put(12).putShort(0).putInt(++serialSeq)
+                    m.putShort(s.first.toShort()).put(s.second.toByte()).put(s.third.toByte())
+                    repeat(copies) { m.rewind(); net.send(m, pc!!) }
+                }
                 while (running) {
                     val now = System.nanoTime() / 1_000_000
 
                     // Send only on change; sticks and motion are capped at about 120 Hz.
                     val p = input.packet(motion && !input.motionOff)
+                    val route = pc != null && serialUp && now - lastSerialState < 3500
+                    if (route) {
+                        // Before the direct packet is built into "changed": it must not carry these inputs too
+                        val s = input.takeForSerial(p, serialHome)
+                        val differs = !routed || s != lastSerial
+                        if (differs || now - lastSerialSend >= 50) {
+                            sendSerial(s, if (differs) 2 else 1)   // twice: a lost tap can't be repeated
+                            lastSerial = s; lastSerialSend = now
+                        }
+                    } else if (routed && pc != null) {
+                        sendSerial(Triple(0, 0, 0), 2)
+                    }
+                    if (route != routed) {
+                        routed = route
+                        onStatus(if (route) "Buttons go through the consolizer's serial pad"
+                                 else "Buttons go directly to the 3DS")
+                    }
                     val since = now - lastSend
                     val changed = !p.contentEquals(last)
                     val urgent = changed && (last.size != p.size ||
@@ -156,6 +183,11 @@ class Session(
                             val was = sending
                             sending = ok
                             if (was && !ok) clearScreens()
+                        } else if (type == 13 && n >= 12) {
+                            val f = rx.get(8).toInt()
+                            serialUp = f and 1 != 0
+                            serialHome = f and 2 != 0
+                            lastSerialState = now
                         } else if (type == 7 && n >= 14) {
                             lastState = now
                             val f = rx.get(8).toInt()
@@ -205,6 +237,7 @@ class Session(
 
                 // Release everything on the target and tell cc3dsfs we are leaving.
                 val idle = Input().packet(false)
+                if (routed) sendSerial(Triple(0, 0, 0), 3)
                 repeat(3) {
                     out.send(ByteBuffer.wrap(idle), target)
                     if (pc != null) net.send(message(5, ++nonce), pc)
@@ -214,9 +247,9 @@ class Session(
         }
     }
 
-    /** 1 = fast receiver, 2 = takes JPEG, 4 = top screen, 8 = audio, 16 = no bottom screen. */
+    /** 1 = fast receiver, 2 = takes JPEG, 4 = top screen, 8 = audio, 16 = no bottom screen, 32 = serial pad state. */
     private fun requestFlags() = (3 or (if (wantTop) 4 else 0) or (if (wantAudio) 8 else 0) or
-        (if (wantBottom) 0 else 16)).toShort()
+        (if (wantBottom) 0 else 16) or 32).toShort()
 
     private fun message(type: Int, value: Int, extra: ByteArray = ByteArray(0)): ByteBuffer {
         val b = ByteBuffer.allocate(12 + extra.size).order(ByteOrder.LITTLE_ENDIAN)

@@ -65,9 +65,36 @@ class Input {
         return b.array()
     }
 
+    /**
+     * For a consolizer with a serial pad: takes the buttons and circle pad out of a packet() result (which is left
+     * neutral for those) and returns them as the pad's mask, x and y. HOME only moves if [homeOverSerial].
+     */
+    fun takeForSerial(p: ByteArray, homeOverSerial: Boolean): Triple<Int, Int, Int> {
+        val b = ByteBuffer.wrap(p).order(ByteOrder.LITTLE_ENDIAN)
+        val pressed = b.getInt(0).inv() and 0xFFF
+        var mask = 0
+        for (i in SERIAL_BITS.indices) if (pressed and (1 shl i) != 0) mask = mask or SERIAL_BITS[i]
+        var x = 0
+        var y = 0
+        if (b.getInt(8) != 0x7FF7FF) {
+            x = (lx.coerceIn(-1f, 1f) * 100).toInt()
+            y = (ly.coerceIn(-1f, 1f) * 100).toInt()
+        }
+        if (homeOverSerial && (b.getInt(16) and 1) != 0) {
+            mask = mask or 0x0800
+            b.putInt(16, b.getInt(16) and 1.inv())
+        }
+        b.putInt(0, 0xFFF)
+        b.putInt(8, 0x7FF7FF)
+        return Triple(mask, x, y)
+    }
+
     private fun clamp(v: Float, max: Int) = v.toInt().coerceIn(0, max)
 
     companion object {
+        /** Pad bit for each 3DS bit: A B Select Start Right Left Up Down R L X Y */
+        private val SERIAL_BITS = intArrayOf(0x0010, 0x0040, 0x1000, 0x0400, 0x8000, 0x0002,
+            0x0001, 0x4000, 0x0200, 0x2000, 0x0008, 0x0020)
         const val HOME_COMBO = 0x308   // L + R + Start
         const val STOP_COMBO = 0x248   // Up + L + Start
     }
