@@ -21,7 +21,7 @@ class Session(
     private val input: Input, private val targetIp: String, private val pcIp: String?,
     private val motion: Boolean, private val wantAudio: Boolean,
     audioManager: AudioManager, audioOutput: Int, private val onStatus: (String) -> Unit,
-    private val onFrame: (top: Boolean, Bitmap?) -> Unit
+    private val onFrame: (top: Boolean, Bitmap?, x: Int, y: Int) -> Unit
 ) : Thread() {
     @Volatile private var running = true
     @Volatile private var sending = false
@@ -37,6 +37,8 @@ class Session(
         val raw = ByteArray(153600)
         val seen = BooleanArray(128)
         var frameId = 0
+        var originX = 0
+        var originY = 0
         var got = 0
         var count = 128
         var size = 0
@@ -51,13 +53,14 @@ class Session(
 
         /** Hands the finished picture to the decoder. If it is busy, only the newest one is kept. */
         fun show(format: Int) {
+            val x = originX; val y = originY
             if (newest.getAndSet(raw.copyOf(size) to format) == null) decoder.execute {
                 val (data, kind) = newest.getAndSet(null) ?: return@execute
                 val bmp = if (kind == 1) BitmapFactory.decodeByteArray(data, 0, data.size)
                     else if (!isTop && data.size == raw.size) Bitmap.createBitmap(320, 240, Bitmap.Config.RGB_565)
                         .apply { copyPixelsFromBuffer(ByteBuffer.wrap(data)) }
                     else null
-                if (bmp != null && sending) onFrame(isTop, bmp)
+                if (bmp != null && sending) onFrame(isTop, bmp, x, y)
             }
         }
 
@@ -80,7 +83,7 @@ class Session(
 
     private fun clearScreens() {
         bottom.haveId = false; top.haveId = false
-        onFrame(false, null); onFrame(true, null)
+        onFrame(false, null, 0, 0); onFrame(true, null, 0, 0)
     }
 
     private fun loop() {
@@ -251,7 +254,7 @@ class Session(
 
     /** 1 = fast receiver, 2 = takes JPEG, 4 = top screen, 8 = audio, 16 = no bottom screen, 32 = serial pad state. */
     private fun requestFlags() = (3 or (if (wantTop) 4 else 0) or (if (wantAudio) 8 else 0) or
-        (if (wantBottom) 0 else 16) or 32).toShort()
+        (if (wantBottom) 0 else 16) or 32 or 64).toShort()
 
     private fun message(type: Int, value: Int, extra: ByteArray = ByteArray(0)): ByteBuffer {
         val b = ByteBuffer.allocate(12 + extra.size).order(ByteOrder.LITTLE_ENDIAN)
@@ -272,6 +275,8 @@ class Session(
             frameId = id; haveId = true; got = 0; size = 0; count = total; seen.fill(false)
         }
         if (id != frameId || total != count || seen[index]) return false
+        originX = b.get(6).toInt() and 255
+        originY = b.get(7).toInt() and 255
         System.arraycopy(b.array(), 24, raw, index * 1200, len)
         seen[index] = true
         if (index == total - 1) size = index * 1200 + len

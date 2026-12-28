@@ -100,6 +100,14 @@ class MainActivity : Activity(), SensorEventListener {
             setOnClickListener { showMotionSettings(box.parent as View) }
         })
         box.addView(Button(this).apply {
+            text = "Graphics"
+            setOnClickListener {
+                val screen = box.parent as View
+                closeSubScreen = { closeSubScreen = null; setContentView(screen) }
+                showGraphics()
+            }
+        })
+        box.addView(Button(this).apply {
             text = "Set up Joy-Cons"
             setOnClickListener {
                 // Come back to this same screen, keeping what was typed
@@ -171,6 +179,22 @@ class MainActivity : Activity(), SensorEventListener {
         setContentView(ScrollView(this).apply { addView(box) })
     }
 
+    private fun showGraphics() = setContentView(graphicsView(this, prefs) { closeSubScreen?.invoke() })
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(request: Int, result: Int, data: android.content.Intent?) {
+        val tree = data?.data ?: return
+        if (request != IMPORT_REQUEST || result != RESULT_OK) return
+        Toast.makeText(this, "Importing...", Toast.LENGTH_SHORT).show()
+        Thread {
+            val ok = runCatching { importFolder(this, tree) }.isSuccess
+            runOnUiThread {
+                Toast.makeText(this, if (ok) "Import done" else "Import failed", Toast.LENGTH_SHORT).show()
+                if (closeSubScreen != null) showGraphics()
+            }
+        }.start()
+    }
+
     private fun micAllowed() =
         checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) == android.content.pm.PackageManager.PERMISSION_GRANTED
 
@@ -205,8 +229,8 @@ class MainActivity : Activity(), SensorEventListener {
         val pc = if (usePc) prefs.getString("pc", "") else null
         session = Session(input, prefs.getString("ip", "")!!, pc, motion, prefs.getBoolean("audio", false),
             getSystemService(android.media.AudioManager::class.java), prefs.getInt("audioOutput", 0),
-            { text -> runOnUiThread { Toast.makeText(this, text, Toast.LENGTH_LONG).show() } }) { top, bmp ->
-            for (v in listOfNotNull(view, externalView)) if (v.top == top) v.post { v.frame = bmp }
+            { text -> runOnUiThread { Toast.makeText(this, text, Toast.LENGTH_LONG).show() } }) { top, bmp, x, y ->
+            for (v in listOfNotNull(view, externalView)) if (v.top == top) v.post { v.show(bmp, x, y) }
         }
         showExternal()   // before starting, so the first request asks for the right screens
         session?.start()
