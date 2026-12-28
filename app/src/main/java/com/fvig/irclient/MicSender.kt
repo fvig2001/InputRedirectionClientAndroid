@@ -21,7 +21,7 @@ class MicSender(private val pcIp: String, private val gain: Float) : Thread() {
         var record: AudioRecord? = null
         try {
             val min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            val rec = AudioRecord(MediaRecorder.AudioSource.MIC, RATE, AudioFormat.CHANNEL_IN_MONO,
+            val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION,   /* no noise suppression or auto gain */ RATE, AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT, maxOf(min, SAMPLES * 4))
             record = rec
             rec.startRecording()

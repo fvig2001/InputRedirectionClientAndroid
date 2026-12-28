@@ -108,13 +108,14 @@ class Session(
                 var lastPadTime = 0L
                 var lastState = 0L
                 // Serial pad on the consolizer
-                var serialUp = false; var serialHome = false; var lastSerialState = 0L
+                var serialUp = false; var serialHome = false; var serialDs = false; var lastSerialState = 0L
                 var routed = false; var serialSeq = 0; var lastSerialSend = 0L
-                var lastSerial = Triple(0, 0, 0)
-                fun sendSerial(s: Triple<Int, Int, Int>, copies: Int) {
-                    val m = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+                var lastSerial = Input.SerialInput()
+                fun sendSerial(s: Input.SerialInput, copies: Int) {
+                    val m = ByteBuffer.allocate(18).order(ByteOrder.LITTLE_ENDIAN)
                     m.put("IRBS".toByteArray()).put(1).put(12).putShort(0).putInt(++serialSeq)
-                    m.putShort(s.first.toShort()).put(s.second.toByte()).put(s.third.toByte())
+                    m.putShort(s.mask.toShort()).put(s.x.toByte()).put(s.y.toByte())
+                    m.put(s.extra.toByte()).put(s.ry.toByte())
                     repeat(copies) { m.rewind(); net.send(m, pc!!) }
                 }
                 while (running) {
@@ -125,14 +126,14 @@ class Session(
                     val route = pc != null && serialUp && now - lastSerialState < 3500
                     if (route) {
                         // Before the direct packet is built into "changed": it must not carry these inputs too
-                        val s = input.takeForSerial(p, serialHome)
+                        val s = input.takeForSerial(p, serialHome, serialDs)
                         val differs = !routed || s != lastSerial
                         if (differs || now - lastSerialSend >= 50) {
                             sendSerial(s, if (differs) 2 else 1)   // twice: a lost tap can't be repeated
                             lastSerial = s; lastSerialSend = now
                         }
                     } else if (routed && pc != null) {
-                        sendSerial(Triple(0, 0, 0), 2)
+                        sendSerial(Input.SerialInput(), 2)
                     }
                     if (route != routed) {
                         routed = route
@@ -187,6 +188,7 @@ class Session(
                             val f = rx.get(8).toInt()
                             serialUp = f and 1 != 0
                             serialHome = f and 2 != 0
+                            serialDs = f and 4 != 0
                             lastSerialState = now
                         } else if (type == 7 && n >= 14) {
                             lastState = now
@@ -237,7 +239,7 @@ class Session(
 
                 // Release everything on the target and tell cc3dsfs we are leaving.
                 val idle = Input().packet(false)
-                if (routed) sendSerial(Triple(0, 0, 0), 3)
+                if (routed) sendSerial(Input.SerialInput(), 3)
                 repeat(3) {
                     out.send(ByteBuffer.wrap(idle), target)
                     if (pc != null) net.send(message(5, ++nonce), pc)

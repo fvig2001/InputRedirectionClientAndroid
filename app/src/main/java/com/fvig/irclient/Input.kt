@@ -69,7 +69,7 @@ class Input {
      * For a consolizer with a serial pad: takes the buttons and circle pad out of a packet() result (which is left
      * neutral for those) and returns them as the pad's mask, x and y. HOME only moves if [homeOverSerial].
      */
-    fun takeForSerial(p: ByteArray, homeOverSerial: Boolean): Triple<Int, Int, Int> {
+    fun takeForSerial(p: ByteArray, homeOverSerial: Boolean, dsMode: Boolean): SerialInput {
         val b = ByteBuffer.wrap(p).order(ByteOrder.LITTLE_ENDIAN)
         val pressed = b.getInt(0).inv() and 0xFFF
         var mask = 0
@@ -86,10 +86,17 @@ class Input {
         }
         b.putInt(0, 0xFFF)
         b.putInt(8, 0x7FF7FF)
-        return Triple(mask, x, y)
+        // ZL, ZR and the right stick also go to the consolizer; in its DS mode they are only for the consolizer
+        val ir = if (b.getInt(12) == 0x80800081.toInt()) 0 else p[13].toInt()
+        val extra = (if (ir and 4 != 0) 1 else 0) or (if (ir and 2 != 0) 2 else 0)
+        val cstickY = if (b.getInt(12) == 0x80800081.toInt()) 0 else (ry.coerceIn(-1f, 1f) * 100).toInt()
+        if (dsMode) b.putInt(12, 0x80800081.toInt())
+        return SerialInput(mask, x, y, extra, cstickY)
     }
 
     private fun clamp(v: Float, max: Int) = v.toInt().coerceIn(0, max)
+
+    data class SerialInput(val mask: Int = 0, val x: Int = 0, val y: Int = 0, val extra: Int = 0, val ry: Int = 0)
 
     companion object {
         /** Pad bit for each 3DS bit: A B Select Start Right Left Up Down R L X Y */
