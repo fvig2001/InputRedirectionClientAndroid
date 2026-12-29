@@ -100,6 +100,24 @@ class MainActivity : Activity(), SensorEventListener {
             setOnClickListener { showMotionSettings(box.parent as View) }
         })
         box.addView(Button(this).apply {
+            fun label() {
+                val code = prefs.getInt("homeButton", 0)
+                text = "Home button: " + if (code == 0) "not set" else KeyEvent.keyCodeToString(code).removePrefix("KEYCODE_")
+            }
+            label()
+            setOnClickListener {
+                fun save(code: Int) { prefs.edit().putInt("homeButton", code).apply(); label() }
+                android.app.AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Press the button to use as HOME")
+                    .setNeutralButton("Clear") { _, _ -> save(0) }
+                    .setNegativeButton("Cancel", null)
+                    .setOnKeyListener { dialog, code, e ->
+                        if (code == KeyEvent.KEYCODE_BACK || e.action != KeyEvent.ACTION_DOWN) false
+                        else { save(code); dialog.dismiss(); true }
+                    }.show()
+            }
+        })
+        box.addView(Button(this).apply {
             text = "Graphics"
             setOnClickListener {
                 val screen = box.parent as View
@@ -333,6 +351,7 @@ class MainActivity : Activity(), SensorEventListener {
         val down = e.action == KeyEvent.ACTION_DOWN
         if (down && e.repeatCount > 0 && e.keyCode != KeyEvent.KEYCODE_BACK) return true
         val swap = prefs.getBoolean("swap", false)
+        if (e.keyCode == prefs.getInt("homeButton", 0)) { input.homeKey = down; return true }
         val bit = when (e.keyCode) {
             KeyEvent.KEYCODE_BUTTON_A -> if (swap) 1 else 0
             KeyEvent.KEYCODE_BUTTON_B -> if (swap) 0 else 1
