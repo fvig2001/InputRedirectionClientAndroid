@@ -19,14 +19,19 @@ class Input {
     @Volatile var l3 = false
     @Volatile var r3 = false
     @Volatile var mouse = false      // cc3dsfs virtual mouse is on: the right stick belongs to it
+    @Volatile var touchKeys = false  // cc3dsfs touch key mode: the D-pad chooses slides, the game doesn't get it
+    var dpad = 0                     // What packet() last saw: right, left, up, down
     @Volatile var motionOff = false  // switched off with L3 in cc3dsfs
     @Volatile var remoteTouch = -1   // click in the cc3dsfs window
+    @Volatile var remap = IntArray(Remap.SOURCES)   // from cc3dsfs, never modified in place
     private var homeLatched = false
+    // What packet() sent after reassignment, for takeForSerial (same thread)
+    private var outLx = 0f; private var outLy = 0f; private var outCy = 0f
 
     fun reset() {
         keys = 0; hat = 0; lx = 0f; ly = 0f; rx = 0f; ry = 0f; touch = -1
         zlKey = false; zrKey = false; zlAxis = false; zrAxis = false; homeKey = false
-        l3 = false; r3 = false; mouse = false; motionOff = false; remoteTouch = -1
+        l3 = false; r3 = false; mouse = false; touchKeys = false; motionOff = false; remoteTouch = -1
         homeLatched = false
     }
 
@@ -36,6 +41,11 @@ class Input {
         val combo = (k and HOME_COMBO) == HOME_COMBO
         if (combo) homeLatched = true else if (k and HOME_COMBO == 0) homeLatched = false
         if (homeLatched) k = k and HOME_COMBO.inv()
+        // After the HOME combo, which only counts the real buttons
+        val m = Remap.apply(remap, zlKey || zlAxis, zrKey || zrAxis, rx, ry, mouse)
+        k = k or m.keys
+        dpad = (k shr 4) and 0xF
+        if (touchKeys) k = k and 0xF0.inv()
 
         val b = ByteBuffer.allocate(if (motion) 36 else 20).order(ByteOrder.LITTLE_ENDIAN)
         b.putInt(k.inv() and 0xFFF)
@@ -44,19 +54,20 @@ class Input {
         b.putInt(if (t < 0) 0x2000000 else
             (1 shl 24) or ((0xFFF * (t shr 16) / 240) shl 12) or (0xFFF * (t and 0xFFFF) / 320))
 
-        val x = lx; val y = ly
+        val x = (lx + m.padX).coerceIn(-1f, 1f); val y = (ly + m.padY).coerceIn(-1f, 1f)
+        outLx = x; outLy = y; outCy = m.cy
         b.putInt(if (x == 0f && y == 0f) 0x7FF7FF else
             (clamp(y * 0x5D0 + 0x800, 0xFFF) shl 12) or clamp(x * 0x5D0 + 0x800, 0xFFF))
 
-        val cx = if (mouse) 0f else rx
-        val cy = if (mouse) 0f else ry
-        val ir = (if (zrKey || zrAxis) 2 else 0) or (if (zlKey || zlAxis) 4 else 0)
+        val cx = m.cx
+        val cy = m.cy
+        val ir = (if (m.zr) 2 else 0) or (if (m.zl) 4 else 0)
         val s = sqrt(0.5f) * 127
         b.putInt(if (cx == 0f && cy == 0f && ir == 0) 0x80800081.toInt() else
             (clamp(s * (cy - cx) + 128, 255) shl 24) or (clamp(s * (cx + cy) + 128, 255) shl 16) or
             (ir shl 8) or 0x81)
 
-        b.putInt(if (combo || homeKey) 1 else 0)
+        b.putInt(if (combo || homeKey || m.home) 1 else 0)
         if (motion) {
             accel.forEach { b.putShort(it) }
             gyro.forEach { b.putShort(it) }
@@ -77,8 +88,8 @@ class Input {
         var x = 0
         var y = 0
         if (b.getInt(8) != 0x7FF7FF) {
-            x = (lx.coerceIn(-1f, 1f) * 100).toInt()
-            y = (ly.coerceIn(-1f, 1f) * 100).toInt()
+            x = (outLx * 100).toInt()
+            y = (outLy * 100).toInt()
         }
         if (homeOverSerial && (b.getInt(16) and 1) != 0) {
             mask = mask or 0x0800
@@ -89,7 +100,7 @@ class Input {
         // ZL, ZR and the right stick also go to the consolizer; in its DS mode they are only for the consolizer
         val ir = if (b.getInt(12) == 0x80800081.toInt()) 0 else p[13].toInt()
         val extra = (if (ir and 4 != 0) 1 else 0) or (if (ir and 2 != 0) 2 else 0)
-        val cstickY = if (b.getInt(12) == 0x80800081.toInt()) 0 else (ry.coerceIn(-1f, 1f) * 100).toInt()
+        val cstickY = if (b.getInt(12) == 0x80800081.toInt()) 0 else (outCy.coerceIn(-1f, 1f) * 100).toInt()
         if (dsMode) b.putInt(12, 0x80800081.toInt())
         return SerialInput(mask, x, y, extra, cstickY)
     }

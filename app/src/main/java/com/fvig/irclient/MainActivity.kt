@@ -232,6 +232,8 @@ class MainActivity : Activity(), SensorEventListener {
 
     private fun start() {
         val view = mirror ?: return
+        // The last reassignment cc3dsfs sent also applies before (or without) hearing from it again
+        input.remap = Remap.parse(prefs.getString("remap", null))
         val wifi = applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
         val mode = if (android.os.Build.VERSION.SDK_INT >= 29)
             android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
@@ -247,7 +249,8 @@ class MainActivity : Activity(), SensorEventListener {
         val pc = if (usePc) prefs.getString("pc", "") else null
         session = Session(input, prefs.getString("ip", "")!!, pc, motion, prefs.getBoolean("audio", false),
             getSystemService(android.media.AudioManager::class.java), prefs.getInt("audioOutput", 0),
-            { text -> runOnUiThread { Toast.makeText(this, text, Toast.LENGTH_LONG).show() } }) { top, bmp, x, y ->
+            { text -> runOnUiThread { Toast.makeText(this, text, Toast.LENGTH_LONG).show() } },
+            { map -> prefs.edit().putString("remap", Remap.format(map)).apply() }) { top, bmp, x, y ->
             for (v in listOfNotNull(view, externalView)) if (v.top == top) v.post { v.show(bmp, x, y) }
         }
         showExternal()   // before starting, so the first request asks for the right screens

@@ -21,6 +21,7 @@ class Session(
     private val input: Input, private val targetIp: String, private val pcIp: String?,
     private val motion: Boolean, private val wantAudio: Boolean,
     audioManager: AudioManager, audioOutput: Int, private val onStatus: (String) -> Unit,
+    private val onRemap: (IntArray) -> Unit,
     private val onFrame: (top: Boolean, Bitmap?, x: Int, y: Int) -> Unit
 ) : Thread() {
     @Volatile private var running = true
@@ -158,14 +159,14 @@ class Session(
                     if (pc != null) {
                         val pad = ByteBuffer.allocate(14).order(ByteOrder.LITTLE_ENDIAN)
                         pad.put("IRBS".toByteArray()).put(1).put(6).putShort(0)
-                        pad.put(((if (input.l3) 1 else 0) or (if (input.r3) 2 else 0)).toByte()).put(0)
+                        pad.put(((if (input.l3) 1 else 0) or (if (input.r3) 2 else 0)).toByte()).put(input.dpad.toByte())
                         pad.putShort((input.rx.coerceIn(-1f, 1f) * 32767).toInt().toShort())
                         pad.putShort((input.ry.coerceIn(-1f, 1f) * 32767).toInt().toShort())
                         val bytes = pad.array()
                         if (now - lastPadTime >= 200 || (now - lastPadTime >= 8 && !bytes.contentEquals(lastPad))) {
                             net.send(ByteBuffer.wrap(bytes), pc); lastPad = bytes; lastPadTime = now
                         }
-                        if (now - lastState > 1000) { input.mouse = false; input.remoteTouch = -1; input.motionOff = false }
+                        if (now - lastState > 1000) { input.mouse = false; input.touchKeys = false; input.remoteTouch = -1; input.motionOff = false }
                     }
 
                     for (i in 0 until 512) {
@@ -187,6 +188,9 @@ class Session(
                             val was = sending
                             sending = ok
                             if (was && !ok) clearScreens()
+                        } else if (type == 14 && n >= 14) {
+                            val map = Remap.parse((0 until Remap.SOURCES).joinToString(",") { rx.get(8 + it).toString() })
+                            if (!map.contentEquals(input.remap)) { input.remap = map; onRemap(map) }
                         } else if (type == 13 && n >= 12) {
                             val f = rx.get(8).toInt()
                             serialUp = f and 1 != 0
@@ -198,6 +202,7 @@ class Session(
                             val f = rx.get(8).toInt()
                             input.mouse = f and 1 != 0
                             input.motionOff = f and 4 != 0
+                            input.touchKeys = f and 8 != 0
                             input.remoteTouch = if (f and 2 == 0) -1 else
                                 (rx.getShort(12).toInt().coerceIn(0, 239) shl 16) or rx.getShort(10).toInt().coerceIn(0, 319)
                         } else if ((type == bottom.fragmentType || type == top.fragmentType) && n >= 24) {
@@ -252,9 +257,9 @@ class Session(
         }
     }
 
-    /** 1 = fast receiver, 2 = takes JPEG, 4 = top screen, 8 = audio, 16 = no bottom screen, 32 = serial pad state. */
+    /** 1 = fast receiver, 2 = takes JPEG, 4 = top screen, 8 = audio, 16 = no bottom screen, 32 = serial pad state, 64 = cropped pictures, 128 = button reassignment. */
     private fun requestFlags() = (3 or (if (wantTop) 4 else 0) or (if (wantAudio) 8 else 0) or
-        (if (wantBottom) 0 else 16) or 32 or 64).toShort()
+        (if (wantBottom) 0 else 16) or 32 or 64 or 128).toShort()
 
     private fun message(type: Int, value: Int, extra: ByteArray = ByteArray(0)): ByteBuffer {
         val b = ByteBuffer.allocate(12 + extra.size).order(ByteOrder.LITTLE_ENDIAN)
